@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>N.O.V.A. Kontrol Paneli</title>
+    <style>
+        body { font-family: sans-serif; padding: 20px; max-width: 800px; margin: auto; background-color: #f4f4f9;}
+        .controls { margin-bottom: 20px; padding: 15px; background: #e0e0e0; border-radius: 8px;}
+        button { padding: 10px 15px; margin-right: 10px; cursor: pointer; border: none; border-radius: 5px; background-color: #007bff; color: white; font-weight: bold;}
+        button:disabled { background-color: #a0c4ff; cursor: not-allowed; }
+        #logs { background: #1e1e1e; color: #00ff00; padding: 15px; border-radius: 8px; height: 400px; overflow-y: auto; font-family: monospace; font-size: 14px; }
+        .log-entry { margin-bottom: 5px; border-bottom: 1px solid #333; padding-bottom: 5px; }
+        .tool-log { color: #ffeb3b; }
+        .gemini-log { color: #03a9f4; }
+        .system-log { color: #ff5722; font-weight: bold; }
+        input[type="text"] { padding: 10px; width: calc(100% - 110px); border: 1px solid #ccc; border-radius: 5px;}
+    </style>
+</head>
+<body>
+
+    <h2>N.O.V.A. - Canlı Ses & Görüntü Bağlantısı</h2>
+    
+    <div class="controls">
+        <button id="btn-connect">Bağlan & Mikrofonu Aç</button>
+        <button id="btn-screen" disabled>Ekran Paylaşımını Başlat</button>
+        <br><br>
+        <input type="text" id="text-input" placeholder="N.O.V.A.'ya yazılı bir mesaj gönderin..." disabled>
+        <button id="btn-send" disabled>Gönder</button>
+    </div>
+
+    <div id="logs"></div>
+
+    <script>
+        let ws;
+        let audioContext;
+        let screenInterval;
+        let nextPlayTime = 0;
+        let mediaStream = null; // Mikrofon stream'ini tutmak için
+        let videoStream = null; // Ekran stream'ini tutmak için
+
+        const btnConnect = document.getElementById('btn-connect');
+        const btnScreen = document.getElementById('btn-screen');
+        const btnSend = document.getElementById('btn-send');
+        const textInput = document.getElementById('text-input');
+        const logsDiv = document.getElementById('logs');
+
+        function log(message, className="log-entry") {
+            const div = document.createElement('div');
+            div.className = `log-entry ${className}`;
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            logsDiv.prepend(div);
+        }
+
+        btnConnect.onclick = async () => {
+            log("N.O.V.A. sistemine bağlanılıyor...", "system-log");
+            ws = new WebSocket(`ws://${window.location.host}/ws`);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = async () => {
+                log("Bağlantı başarılı. Mikrofon dinleniyor...", "system-log");
+                btnConnect.disabled = true;
+                btnScreen.disabled = false;
+                btnSend.disabled = false;
+                textInput.disabled = false;
+
+                // 1. Mikrofonu yakala ve 16000Hz PCM olarak yolla
+                try {
+                    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    audioContext = new window.AudioContext({ sampleRate: 16000 });
+                    const source = audioContext.createMediaStreamSource(mediaStream);
+                    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+                    processor.onaudioprocess = (e) => {
+                        if (ws.readyState !== WebSocket.OPEN) return;
+                        const inputData = e.inputBuffer.getChannelData(0);
+                        const pcm16 = new Int16Array(inputData.length);
+                        for (let i = 0; i < inputData.length; i++) {
+                            pcm16[i] = Math.max(-1, Math.min(1, inputData[i])) * 0x7FFF;
+                        }
+                        ws.send(pcm16.buffer); // Sesi gönder
+                    };
+
+                    source.connect(processor);
+                    processor.connect(audioContext.destination);
+                } catch (err) {
+                    log("Mikrofon erişim hatası: " + err.message, "system-log");
+                }
+            };
+
+            ws.onmessage = (e) => {
+                // 2. Gelen Ses ve Eventleri İşle
+                if (typeof e.data === "string") {
+                    const event = JSON.parse(e.data);
+                    if (event.type === "gemini") {
+                        log(`N.O.V.A.: ${event.text}`, "gemini-log");
+                    } else if (event.type === "tool_call") {
+                        log(`⚙️ Fonksiyon Çalıştı: ${event.name} | Sonuç: ${event.result}`, "tool-log");
+                        
+                        // --- UYKU MODU MANTIĞI ---
+                        if (event.name === "enable_sleep_mode") {
+                            log("💤 N.O.V.A. uyku moduna geçti. Veri akışı ve mikrofon kapatılıyor...", "system-log");
+                            
+                            // 1. Ekran paylaşımı döngüsünü durdur
+                            if (screenInterval) clearInterval(screenInterval);
+                            if (videoStream) {
+                                videoStream.getTracks().forEach(track => track.stop());
+                            }
+                            
+                            // 2. Mikrofonu durdur
+                            if (mediaStream) {
+                                mediaStream.getTracks().forEach(track => track.stop());
+                            }
+                            if (audioContext) {
+                                audioContext.close();
+                            }
+                            
+                            // 3. WebSocket bağlantısını tamamen kes
+                            if (ws.readyState === WebSocket.OPEN) {
+                                ws.close();
+                            }
+                            
+                            // 4. Arayüz butonlarını tekrar bağlanabilmek için sıfırla
+                            btnConnect.disabled = false;
+                            btnScreen.disabled = true;
+                            btnSend.disabled = true;
+                            textInput.disabled = true;
+                        }
+                        // ---------------------------------
+
+                    } else if (event.type === "user") {
+                        log(`Sen: ${event.text}`);
+                    }
+                } else {
+                    // N.O.V.A.'dan gelen sesi çal
+                    playAudio(e.data);
+                }
+            };
+
+            ws.onclose = () => {
+                log("Bağlantı koptu veya kapatıldı.", "system-log");
+                btnConnect.disabled = false;
+                btnScreen.disabled = true;
+                btnSend.disabled = true;
+                textInput.disabled = true;
+            };
+        };
+
+        // 3. Ekran Paylaşımı
+        btnScreen.onclick = async () => {
+            try {
+                videoStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+                const video = document.createElement('video');
+                video.srcObject = videoStream;
+                await video.play();
+
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+
+                log("Görsel veri aktarımı başladı. Ekran N.O.V.A. ile paylaşılıyor...", "system-log");
+                btnScreen.disabled = true; // Ekran paylaşımı açıkken butonu kilitle
+                
+                // Her 2 saniyede bir ekran görüntüsünü N.O.V.A.'ya yolla
+                screenInterval = setInterval(() => {
+                    if (ws.readyState !== WebSocket.OPEN) return;
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                    
+                    const base64Data = canvas.toDataURL('image/jpeg', 0.5).split(',')[1];
+                    ws.send(JSON.stringify({ type: 'image', data: base64Data }));
+                }, 2000); 
+
+                videoStream.getVideoTracks()[0].onended = () => {
+                    clearInterval(screenInterval);
+                    log("Görsel veri aktarımı durduruldu.", "system-log");
+                    btnScreen.disabled = false;
+                };
+            } catch (err) {
+                log("Ekran paylaşımı hatası: " + err.message, "system-log");
+            }
+        };
+
+        // 4. Metin Gönderimi
+        btnSend.onclick = () => {
+            const text = textInput.value;
+            if (text && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({text: text})); // backend'deki json payload mantığıyla uyumlu olması için JSON.stringify kullanılabilir, ancak main.py'deki mantığa göre direkt string de gidebiliyordu.
+                log(`Sen (Yazılı): ${text}`);
+                textInput.value = '';
+            }
+        };
+
+        // Enter tuşu ile de mesaj gönderebilmek için
+        textInput.addEventListener("keypress", function(event) {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                btnSend.click();
+            }
+        });
+
+        // Gelen PCM ses verisini çalma fonksiyonu
+        function playAudio(arrayBuffer) {
+            if (!audioContext || audioContext.state === 'closed') return;
+            const int16Array = new Int16Array(arrayBuffer);
+            const float32Array = new Float32Array(int16Array.length);
+            for (let i = 0; i < int16Array.length; i++) {
+                float32Array[i] = int16Array[i] / 0x7FFF;
+            }
+            const audioBuffer = audioContext.createBuffer(1, float32Array.length, 24000);
+            audioBuffer.getChannelData(0).set(float32Array);
+            
+            const source = audioContext.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(audioContext.destination);
+            
+            if (nextPlayTime < audioContext.currentTime) {
+                nextPlayTime = audioContext.currentTime;
+            }
+            source.start(nextPlayTime);
+            nextPlayTime += audioBuffer.duration;
+        }
+    </script>
+</body>
+</html>
